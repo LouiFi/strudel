@@ -38,12 +38,20 @@ const widgetField = StateField.define(
       for (let e of tr.effects) {
         if (e.is(addWidget)) {
           try {
+            // More selective filtering - only remove widgets that might be replaced
+            const newWidgetIds = new Set(e.value.map((config) => getWidgetID(config)));
             widgets = widgets.update({
-              filter: () => false,
+              filter: (from, to, decoration) => {
+                if (decoration.widget instanceof BlockWidget) {
+                  const widgetId = getWidgetID(decoration.widget.widgetConfig);
+                  return !newWidgetIds.has(widgetId);
+                }
+                return true;
+              },
               add: getWidgets(e.value),
             });
           } catch (error) {
-            console.log('err', error);
+            console.log('widget update error:', error);
           }
         }
       }
@@ -64,14 +72,27 @@ export class BlockWidget extends WidgetType {
     super();
     this.widgetConfig = widgetConfig;
   }
-  eq() {
-    return true;
+
+  eq(other) {
+    if (!(other instanceof BlockWidget)) {
+      return false;
+    }
+    const thisId = getWidgetID(this.widgetConfig);
+    const otherId = getWidgetID(other.widgetConfig);
+    return (
+      thisId === otherId &&
+      this.widgetConfig.type === other.widgetConfig.type &&
+      this.widgetConfig.index === other.widgetConfig.index &&
+      this.widgetConfig.to === other.widgetConfig.to
+    );
   }
+
   toDOM() {
     const id = getWidgetID(this.widgetConfig);
     const el = widgetElements[id];
     return el;
   }
+
   ignoreEvent(e) {
     return true;
   }

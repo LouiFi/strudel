@@ -66,11 +66,64 @@ export function repl({
   let allTransform;
   let eachTransform;
 
+  // Block-based evaluation state
+  let codeBlocks = {};
+  let previousCodeblocks = {};
+  let blockMiniLocations = [];
+  let blockWidgets = [];
+  // Track which patterns belong to which blocks: { blockRange: [patternKeys] }
+  let blockPatterns = new Map();
+
+  // Helper function to extract labels from code with their positions
+  function extractLabelsFromCode(code) {
+    const labels = [];
+    // Regex to find label patterns like "d1:" or "myLabel:"
+    const labelRegex = /^(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:)/gm;
+    let match;
+    while ((match = labelRegex.exec(code)) !== null) {
+      labels.push({
+        name: match[2],
+        index: match.index,
+        end: match.index + match[1].length,
+        fullMatch: match[1],
+      });
+    }
+    return labels;
+  }
+
+  // Helper function to handle single label code block storage
+  function handleSingleLabelBlock(label, code, options, meta) {
+    // Store the entire code block under the label name
+    codeBlocks[label.name] = {
+      code: code,
+      range: options.range,
+      labels: [label.name],
+      miniLocations: meta?.miniLocations || [],
+    };
+
+    // Clean up any blocks with conflicting ranges
+    for (const [existingKey, existingBlock] of Object.entries(codeBlocks)) {
+      if (existingKey !== label.name && existingBlock.range && options.range) {
+        const [existingStart, existingEnd] = existingBlock.range;
+        const [newStart, newEnd] = options.range;
+
+        // If ranges overlap (not just touch), remove the stale block
+        if (!(newEnd <= existingStart || newStart >= existingEnd)) {
+          delete codeBlocks[existingKey];
+        }
+      }
+    }
+  }
+
   const hush = function () {
     pPatterns = {};
     anonymousIndex = 0;
     allTransform = undefined;
     eachTransform = undefined;
+    previousCodeblocks = { ...codeBlocks };
+    codeBlocks = {};
+    blockWidgets = [];
+    blockPatterns.clear();
     return silence;
   };
 
@@ -89,7 +142,19 @@ export function repl({
   };
   setTime(() => scheduler.now()); // TODO: refactor?
 
-  const stop = () => scheduler.stop();
+  const stop = () => {
+    previousCodeblocks = { ...codeBlocks }; // Store previous code blocks before clearing
+    codeBlocks = {};
+    blockWidgets = [];
+    blockMiniLocations = [];
+    blockPatterns.clear(); // Clear block pattern tracking
+    pPatterns = {};
+    updateState({
+      miniLocations: [],
+      widgets: [],
+    });
+    scheduler.stop();
+  };
   const start = () => scheduler.start();
   const pause = () => scheduler.pause();
   const toggle = () => scheduler.toggle();
@@ -197,7 +262,7 @@ export function repl({
     });
   };
 
-  const evaluate = async (code, autostart = true, shouldHush = true) => {
+  const evaluate = async (code, autostart = true, shouldHush = true, blockBased = false, options = {}) => {
     if (!code) {
       throw new Error('no code to evaluate');
     }
@@ -207,17 +272,75 @@ export function repl({
       setTime(() => scheduler.now()); // TODO: refactor?
       await beforeEval?.({ code });
       allTransforms = []; // reset all transforms
-      shouldHush && hush();
+
+      const transpilerOptionsWithBlock = {
+        ...transpilerOptions,
+        blockBased,
+        range: options.range || [],
+      };
+
+      if (!blockBased) {
+        previousCodeblocks = { ...codeBlocks }; // Store previous code blocks before clearing
+        codeBlocks = {};
+        blockMiniLocations = [];
+        blockWidgets = [];
+        shouldHush && hush();
+      } else {
+        // For block-based evaluation, store previous state before modification
+        previousCodeblocks = { ...codeBlocks };
+      }
 
       if (mondo) {
         code = `mondolang\`${code}\``;
       }
-      let { pattern, meta } = await _evaluate(code, transpiler, transpilerOptions);
-      if (Object.keys(pPatterns).length) {
-        let patterns = [];
-        for (const [key, value] of Object.entries(pPatterns)) {
-          patterns.push(value.withState((state) => state.setControls({ id: key })));
+
+      let { pattern, meta } = await _evaluate(code, transpiler, transpilerOptionsWithBlock);
+
+      if (blockBased) {
+        const labels = extractLabelsFromCode(code);
+
+        // Store code blocks in dictionary using labels as keys
+        if (labels.length > 0) {
+          for (let i = 0; i < labels.length; i++) {
+            const label = labels[i];
+            const nextLabel = labels[i + 1] || { index: code.length, end: code.length };
+
+            const labelCode = code.slice(label.index, nextLabel.index);
+            const labelRange = [label.index + options.range[0], label.end + options.range[0]];
+
+            handleSingleLabelBlock(label, labelCode, { ...options, range: labelRange }, meta);
+          }
+        } else {
+          // currently storing anonymous blocks under '$' key as a list
+          // anonymous blocks are generally not good to use with block-based evaluation,
+          // because if you evaluate the same block multiple times they'll just stack
+          // can imagine this being an issue for people who are used to making all blocks anonymous
+          if (!codeBlocks['$']) {
+            codeBlocks['$'] = [];
+          }
+          codeBlocks['$'].push({
+            code: code,
+            range: options.range,
+            miniLocations: meta?.miniLocations || [],
+          });
         }
+
+        // For block-based evaluation, include miniLocations from all blocks
+        // The highlight system will handle selective updates based on the range
+        meta.miniLocations = Object.entries(codeBlocks).flatMap(([key, block]) => {
+          if (key === '$') {
+            // Anonymous blocks are stored as an array of block objects
+            return Array.isArray(block) ? block.flatMap((anonymousBlock) => anonymousBlock.miniLocations || []) : [];
+          } else {
+            // Labeled blocks are stored as single block objects
+            return block.miniLocations || [];
+          }
+        });
+      }
+
+      const allPatterns = Object.values(pPatterns);
+      if (allPatterns.length) {
+        let patterns = allPatterns;
         if (eachTransform) {
           // Explicit lambda so only element (not index and array) are passed
           patterns = patterns.map((x) => eachTransform(x));
@@ -236,6 +359,7 @@ export function repl({
         const message = `got "${typeof evaluated}" instead of pattern`;
         throw new Error(message + (typeof evaluated === 'function' ? ', did you forget to call a function?' : '.'));
       }
+
       logger(`[eval] code updated`);
       pattern = await setPattern(pattern, autostart);
       updateState({
@@ -247,7 +371,7 @@ export function repl({
         schedulerError: undefined,
         pending: false,
       });
-      afterEval?.({ code, pattern, meta });
+      afterEval?.({ code, pattern, meta, range: options.range });
       return pattern;
     } catch (err) {
       logger(`[eval] error: ${err.message}`, 'error');
